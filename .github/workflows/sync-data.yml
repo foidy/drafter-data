@@ -1,0 +1,93 @@
+name: Sync LoLalytics Data
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "scripts/sync_lolalytics.py"
+      - ".github/workflows/sync-data.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-lolalytics-data
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Fetch previous latest and prev-patch snapshots (if present)
+        run: |
+          mkdir -p prev/latest prev/prev-patch
+          gh release download latest -p "meta.json" -p "bundle.json.gz" -D prev/latest || true
+          gh release download prev-patch -p "meta.json" -p "bundle.json.gz" -D prev/prev-patch || true
+
+      - name: Collect and validate statistics snapshot
+        run: |
+          python scripts/sync_lolalytics.py \
+            --out-dir out \
+            --prev-latest prev/latest/bundle.json.gz \
+            --prev-patch prev/prev-patch/bundle.json.gz \
+            --workers 6
+
+      - name: Rotate backup and prev-patch releases
+        run: |
+          if [ -f prev/latest/bundle.json.gz ] && [ -f prev/latest/meta.json ]; then
+            echo "Saving previous latest snapshot into backup release..."
+            if gh release view backup >/dev/null 2>&1; then
+              gh release upload backup prev/latest/meta.json prev/latest/bundle.json.gz --clobber
+            else
+              gh release create backup prev/latest/meta.json prev/latest/bundle.json.gz \
+                --title "Backup Snapshot" \
+                --notes "Automatic fallback copy of the previous working snapshot." \
+                --prerelease
+            fi
+
+            PATCH_CHANGED=$(python -c "import json; print('1' if json.load(open('out/sync_flags.json'))['patch_changed'] else '0')")
+            OLD_PATCH=$(python -c "import json; print(json.load(open('out/sync_flags.json'))['old_patch'] or '')")
+            if [ "$PATCH_CHANGED" = "1" ]; then
+              echo "Patch changed from $OLD_PATCH -> rotating old latest into prev-patch release..."
+              if gh release view prev-patch >/dev/null 2>&1; then
+                gh release upload prev-patch prev/latest/meta.json prev/latest/bundle.json.gz --clobber
+                gh release edit prev-patch --title "Previous Patch ($OLD_PATCH)"
+              else
+                gh release create prev-patch prev/latest/meta.json prev/latest/bundle.json.gz \
+                  --title "Previous Patch ($OLD_PATCH)" \
+                  --notes "Archived final snapshot of patch $OLD_PATCH for smooth patch-transition blending." \
+                  --prerelease
+              fi
+            fi
+          fi
+
+      - name: Publish validated latest snapshot
+        run: |
+          SNAPSHOT_ID=$(python -c "import json; print(json.load(open('out/meta.json'))['snapshot_id'])")
+          PATCH=$(python -c "import json; print(json.load(open('out/meta.json'))['patch'])")
+          DETAILS=$(python -c "import json; print(json.load(open('out/meta.json'))['details_count'])")
+          NOTES="Patch $PATCH · Snapshot $SNAPSHOT_ID · $DETAILS champion-lane detail sets"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest out/meta.json out/bundle.json.gz --clobber
+            gh release edit latest --title "Latest Data (Patch $PATCH)" --notes "$NOTES"
+          else
+            gh release create latest out/meta.json out/bundle.json.gz \
+              --title "Latest Data (Patch $PATCH)" \
+              --notes "$NOTES"
+          fi
